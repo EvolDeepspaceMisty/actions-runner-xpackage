@@ -57,7 +57,7 @@ jobs:
           if [[ -n "${RES_TARGET_ORG:-}" ]]; then echo "::add-mask::${RES_TARGET_ORG}"; fi
           if [[ -n "${RES_TARGET_USER:-}" ]]; then echo "::add-mask::${RES_TARGET_USER}"; fi
 
-          BASE_TMP="/tmp/iso_runner_${GITHUB_RUN_ID}"
+          BASE_TMP="${RUNNER_TEMP:-$PWD/_iso_work}/iso_runner_${GITHUB_RUN_ID}"
           ACT_BIN="${BASE_TMP}/act"
           REPO_DIR="${BASE_TMP}/repo"
           EVENT_JSON="${BASE_TMP}/event.json"
@@ -191,4 +191,4 @@ jobs:
       - name: Cleanup isolated workspace
         if: always()
         run: |
-          rm -rf "/tmp/iso_runner_${GITHUB_RUN_ID}" "${HOME}/.cache/act" || true
+          rm -rf "${RUNNER_TEMP:-$PWD/_iso_work}/iso_runner_${GITHUB_RUN_ID}" "${HOME}/.cache/act" || true
