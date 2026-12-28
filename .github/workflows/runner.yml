@@ -1,0 +1,194 @@
+name: Isolated Workflow Runner
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_full_rebuild:
+        description: "Pass force_full_rebuild=true to target workflow"
+        required: false
+        default: "false"
+      report_failure_to_target:
+        description: "On failure, post diagnostic log to target private repository issue"
+        required: false
+        default: "true"
+
+concurrency:
+  group: isolated-workflow-runner
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Execute external workflow inside local runner
+        env:
+          RUNNER_PAT: ${{ secrets.RUNNER_PAT }}
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_WORKFLOW: ${{ secrets.TARGET_WORKFLOW }}
+          TARGET_REF: ${{ secrets.TARGET_REF }}
+          EXTRA_HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
+          RES_TARGET_URL: ${{ secrets.RES_TARGET_URL }}
+          RES_TARGET_TOKEN: ${{ secrets.RES_TARGET_TOKEN }}
+          RES_TARGET_ORG: ${{ secrets.RES_TARGET_ORG }}
+          RES_TARGET_USER: ${{ secrets.RES_TARGET_USER }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_full_rebuild || 'false' }}
+          REPORT_FAILURE: ${{ github.event.inputs.report_failure_to_target || 'true' }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${RUNNER_PAT}" || -z "${TARGET_REPO}" || -z "${TARGET_WORKFLOW}" ]]; then
+            echo "Missing required secrets (RUNNER_PAT / TARGET_REPO / TARGET_WORKFLOW)." >&2
+            exit 1
+          fi
+          TARGET_REF="${TARGET_REF:-master}"
+          TARGET_OWNER="${TARGET_REPO%%/*}"
+          TARGET_NAME="${TARGET_REPO#*/}"
+
+          # Mask sensitive coordinates so nothing private can ever leak into public logs
+          echo "::add-mask::${TARGET_REPO}"
+          echo "::add-mask::${TARGET_OWNER}"
+          echo "::add-mask::${TARGET_NAME}"
+          echo "::add-mask::${TARGET_WORKFLOW}"
+          if [[ -n "${RES_TARGET_URL:-}" ]]; then echo "::add-mask::${RES_TARGET_URL}"; fi
+          if [[ -n "${RES_TARGET_TOKEN:-}" ]]; then echo "::add-mask::${RES_TARGET_TOKEN}"; fi
+          if [[ -n "${RES_TARGET_ORG:-}" ]]; then echo "::add-mask::${RES_TARGET_ORG}"; fi
+          if [[ -n "${RES_TARGET_USER:-}" ]]; then echo "::add-mask::${RES_TARGET_USER}"; fi
+
+          BASE_TMP="/tmp/iso_runner_${GITHUB_RUN_ID}"
+          ACT_BIN="${BASE_TMP}/act"
+          REPO_DIR="${BASE_TMP}/repo"
+          EVENT_JSON="${BASE_TMP}/event.json"
+          SECRETS_FILE="${BASE_TMP}/secrets.env"
+          ACT_LOG="${BASE_TMP}/run.log"
+          ASKPASS="${BASE_TMP}/askpass.sh"
+
+          rm -rf "$BASE_TMP"
+          mkdir -p "$BASE_TMP"
+
+          echo "Downloading local workflow runner (nektos/act)..."
+          ACT_VER=$(curl -fsSL \
+            -H "Authorization: Bearer ${RUNNER_PAT}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/nektos/act/releases/latest" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
+          curl -fsSL \
+            "https://github.com/nektos/act/releases/download/${ACT_VER}/act_Linux_x86_64.tar.gz" \
+            -o "${BASE_TMP}/act.tar.gz"
+          tar -xzf "${BASE_TMP}/act.tar.gz" -C "${BASE_TMP}" act
+          chmod +x "$ACT_BIN"
+          rm -f "${BASE_TMP}/act.tar.gz"
+          echo "Local workflow runner ready (${ACT_VER})."
+
+          # Clone target repository silently using temporary GIT_ASKPASS (non-sparse so go-git works cleanly)
+          printf '#!/bin/sh\ncase "$1" in\n  *Username*) echo "x-access-token" ;;\n  *Password*) echo "${RUNNER_PAT}" ;;\nesac\n' > "$ASKPASS"
+          chmod 700 "$ASKPASS"
+
+          echo "Fetching target workflow definition..."
+          GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 \
+            git clone --depth=1 --branch "${TARGET_REF}" \
+              "https://github.com/${TARGET_REPO}.git" "$REPO_DIR" >/dev/null 2>&1
+
+          if [[ ! -f "${REPO_DIR}/.github/workflows/${TARGET_WORKFLOW}" ]]; then
+            echo "Target workflow file not found in repository." >&2
+            exit 1
+          fi
+
+          # Prepare synthetic workflow_dispatch event & isolated secrets file
+          EVENT_JSON="$EVENT_JSON" TARGET_REPO="$TARGET_REPO" TARGET_OWNER="$TARGET_OWNER" TARGET_NAME="$TARGET_NAME" FORCE_REBUILD="$FORCE_REBUILD" python3 -c '
+          import json, os
+          ev = {
+              "inputs": {
+                  "runner_label": "",
+                  "force_full_rebuild": os.environ["FORCE_REBUILD"],
+                  "force_update": os.environ["FORCE_REBUILD"],
+              },
+              "repository": {
+                  "name": os.environ["TARGET_NAME"],
+                  "full_name": os.environ["TARGET_REPO"],
+                  "owner": {"login": os.environ["TARGET_OWNER"]},
+              },
+          }
+          with open(os.environ["EVENT_JSON"], "w", encoding="utf-8") as f:
+              json.dump(ev, f)
+          '
+
+          umask 077
+          printf 'GH_PAT=%s\n' "${RUNNER_PAT}" > "$SECRETS_FILE"
+          if [[ -n "${EXTRA_HTTP_PROXY:-}" ]]; then
+            printf 'HTTP_PROXY=%s\n' "${EXTRA_HTTP_PROXY}" >> "$SECRETS_FILE"
+            printf 'PROXY=%s\n' "${EXTRA_HTTP_PROXY}" >> "$SECRETS_FILE"
+          fi
+          if [[ -n "${RES_TARGET_URL:-}" ]]; then
+            printf 'RES_TARGET_URL=%s\n' "${RES_TARGET_URL}" >> "$SECRETS_FILE"
+          fi
+          if [[ -n "${RES_TARGET_TOKEN:-}" ]]; then
+            printf 'RES_TARGET_TOKEN=%s\n' "${RES_TARGET_TOKEN}" >> "$SECRETS_FILE"
+          fi
+          if [[ -n "${RES_TARGET_ORG:-}" ]]; then
+            printf 'RES_TARGET_ORG=%s\n' "${RES_TARGET_ORG}" >> "$SECRETS_FILE"
+          fi
+          if [[ -n "${RES_TARGET_USER:-}" ]]; then
+            printf 'RES_TARGET_USER=%s\n' "${RES_TARGET_USER}" >> "$SECRETS_FILE"
+          fi
+
+          # Run nektos/act in host mode with a clean environment (zero outer GITHUB_* contamination,
+          # zero private output printed to public Actions logs!)
+          CLEAN_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          echo "Running target workflow inside isolated runner..."
+          START_EPOCH=$(date +%s)
+          (
+            cd "$REPO_DIR"
+            env -i HOME="$HOME" USER="$USER" PATH="$CLEAN_PATH" LANG="C.UTF-8" \
+              "$ACT_BIN" workflow_dispatch \
+                -W ".github/workflows/${TARGET_WORKFLOW}" \
+                -P "ubuntu-latest=-self-hosted" \
+                -e "$EVENT_JSON" \
+                --secret-file "$SECRETS_FILE" \
+                --var "EVOL_ORG=${TARGET_OWNER}" \
+                --no-recurse >"$ACT_LOG" 2>&1
+          ) &
+          ACT_PID=$!
+
+          while kill -0 "$ACT_PID" 2>/dev/null; do
+            sleep 30
+            if kill -0 "$ACT_PID" 2>/dev/null; then
+              ELAPSED=$(( $(date +%s) - START_EPOCH ))
+              echo "Inner workflow running... (elapsed ${ELAPSED}s)"
+            fi
+          done
+
+          set +e
+          wait "$ACT_PID"
+          ACT_RC=$?
+          set -e
+          TOTAL_ELAPSED=$(( $(date +%s) - START_EPOCH ))
+          echo "Inner workflow finished (exit_code=${ACT_RC}, elapsed=${TOTAL_ELAPSED}s)."
+
+          if [[ "$ACT_RC" -ne 0 ]]; then
+            if [[ "${REPORT_FAILURE}" == "true" ]]; then
+              echo "Uploading failure diagnostics to private target repository..."
+              TAIL_LOG=$(tail -n 120 "$ACT_LOG" 2>/dev/null || true)
+              BODY_JSON=$(TAIL_LOG="$TAIL_LOG" ACT_RC="$ACT_RC" RUN_ID="$GITHUB_RUN_ID" python3 -c '
+          import json, os
+          rid = os.environ["RUN_ID"]
+          rc = os.environ["ACT_RC"]
+          tail = os.environ["TAIL_LOG"][-55000:]
+          body = f"Isolated runner run `{rid}` failed with exit code `{rc}`.\n\n```text\n{tail}\n```"
+          print(json.dumps({"title": f"[Runner Failure] Run {rid}", "body": body}))
+          ')
+              curl -fsSL -X POST \
+                -H "Authorization: Bearer ${RUNNER_PAT}" \
+                -H "Accept: application/vnd.github+json" \
+                -d "$BODY_JSON" \
+                "https://api.github.com/repos/${TARGET_REPO}/issues" >/dev/null 2>&1 || true
+            fi
+            exit "$ACT_RC"
+          fi
+
+      - name: Cleanup isolated workspace
+        if: always()
+        run: |
+          rm -rf "/tmp/iso_runner_${GITHUB_RUN_ID}" "${HOME}/.cache/act" || true
